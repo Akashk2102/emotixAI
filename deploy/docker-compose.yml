@@ -1,0 +1,41 @@
+version: '3.8'
+
+services:
+  emotix-api:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: emotix-api
+    restart: unless-stopped
+    environment:
+      - HOST=0.0.0.0
+      - PORT=8000
+      - DEVICE=cpu
+      - MODEL_WEIGHTS_PATH=weights/resnet18_fer2013_best.pth
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - OPENAI_MODEL=${OPENAI_MODEL:-gpt-4o-mini}
+    volumes:
+      - ../weights:/app/weights
+      - ../logs:/app/logs
+    expose:
+      - "8000"
+    networks:
+      - emotix-net
+
+  emotix-nginx:
+    image: nginx:alpine
+    container_name: emotix-nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - emotix-api
+    networks:
+      - emotix-net
+
+networks:
+  emotix-net:
+    driver: bridge
