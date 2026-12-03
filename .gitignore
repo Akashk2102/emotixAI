@@ -22,19 +22,27 @@ wheels/
 *.egg-info/
 .installed.cfg
 *.egg
+.pytest_cache/
 
 # Virtual Environment
 .env
 .venv
 
-# PyTorch checkpoints (keep weights dir, ignore huge raw files)
+# Frontend build & dependencies
+frontend/node_modules/
+frontend/dist/
+
+# PyTorch & ONNX checkpoints (keep weights dir, ignore large binaries)
 weights/*.pt
 weights/*.pth
+weights/*.onnx
+weights/*.onnx.data
 !weights/.gitkeep
 
-# Datasets
+# Datasets & generated outputs
 data/*
 !data/.gitkeep
+outputs/
 
 # IDEs
 .vscode/

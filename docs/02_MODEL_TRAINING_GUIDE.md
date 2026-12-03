@@ -1,83 +1,53 @@
 # Emotix AI – Deep Learning & Model Training Deep-Dive
 
-## 1. The FER2013 Dataset
+## 1. Scope & Problem Framing
 
-The **Facial Expression Recognition 2013 (FER2013)** dataset was introduced in the ICML 2013 Challenges in Representation Learning.
+Emotix AI is a **visible facial expression classification** system. Given a detected face image, it predicts one of seven visible expression classes (`0: Angry`, `1: Disgust`, `2: Fear`, `3: Happy`, `4: Sad`, `5: Surprise`, `6: Neutral`). It classifies observable facial patterns only and does **not** claim to infer internal emotional states.
+
+---
+
+## 2. The FER2013 Dataset & Its Limitations
 
 ### Dataset Specifications:
 - **Image Size**: $48 \times 48$ pixels, Grayscale.
-- **Samples**: 35,887 total images:
-  - 28,709 Training samples
-  - 3,589 PublicTest samples (Validation)
-  - 3,589 PrivateTest samples (Final Evaluation)
-- **Classes (7 categories)**:
-  `0: Angry`, `1: Disgust`, `2: Fear`, `3: Happy`, `4: Sad`, `5: Surprise`, `6: Neutral`
+- **Samples**: 35,887 total rows (`Training`: 28,709, `PublicTest`: 3,589, `PrivateTest`: 3,589).
+- **Classes**: `Angry`, `Disgust`, `Fear`, `Happy`, `Sad`, `Surprise`, `Neutral`.
 
-### Challenges & Label Subjectivity:
-1. **Extreme Class Imbalance**:
-   - `Happy` (~7,200 images) and `Neutral` (~4,900 images) dominate.
-   - `Disgust` has only 436 samples in the entire training set.
-2. **Human Benchmark Agreement**:
-   - Studies show human accuracy on FER2013 is only **~65% to 68%** because human annotators frequently disagree on subtle expressions (e.g. slight fear vs surprise, neutral vs sadness).
-   - Therefore, achieving **~65% validation accuracy** is effectively human-level performance!
+### Key Limitations:
+1. **Severe Class Imbalance**: `Happy` (~7,215 train images) far outnumbers `Disgust` (~436 train images).
+2. **Duplicate & Noisy Rows**: FER2013 contains duplicate pixel hashes across splits (risking data leakage) and blank/corrupted images. Our `training/eda.py` and `training/dataset.py` detect and remove corrupted/duplicate rows before splitting.
+3. **Label Subjectivity**: Human agreement on FER2013 is roughly 65–68% due to subtle or ambiguous expressions.
+
+### Why Accuracy Alone Is Misleading on Imbalanced Datasets:
+If a dataset has 28% `Happy` and only 1.5% `Disgust`, a model that ignores `Disgust` completely can still achieve high overall accuracy while having **0% recall** on minority expressions. Therefore, we always report:
+- **Macro F1-score** (weights every class equally regardless of frequency)
+- **Per-class Precision, Recall, and F1-score**
+- **Normalized Confusion Matrix**
+
+And during training, we counter imbalance via:
+- `class_weights` (`w_c = N / (K * N_c)`) in `nn.CrossEntropyLoss`
+- or `WeightedRandomSampler` (`--imbalance_strategy weighted_sampler`).
 
 ---
 
-## 2. Why ResNet-18 & Transfer Learning?
+## 3. Baseline CNN vs. ResNet-18 Transfer Learning
 
-### The Residual Connection Principle:
-In standard deep feedforward networks, adding more layers leads to degradation: gradients vanish during backpropagation ($\nabla L \to 0$).
+### Model A: Baseline CNN (`src/model/baseline_cnn.py`)
+A 4-block CNN (`Conv2d -> BatchNorm2d -> ReLU -> MaxPool2d`) trained from scratch on $48 \times 48$ inputs.
+- **Pros**: Very small parameter count and fast forward pass.
+- **Cons**: Must learn edge, contour, and facial-part detectors entirely from ~28k small noisy faces, which limits generalization.
 
-ResNet introduces the **Identity Shortcut**:
+### Model B: ResNet-18 Transfer Learning (`src/model/architecture.py`)
+Pretrained on ImageNet (1.28M images) with residual skip connections:
 $$\mathcal{H}(x) = \mathcal{F}(x, \{W_i\}) + x$$
-
-When backpropagating the loss $\mathcal{E}$:
-$$\frac{\partial \mathcal{E}}{\partial x} = \frac{\partial \mathcal{E}}{\partial \mathcal{H}} \left( \frac{\partial \mathcal{F}}{\partial x} + 1 \right)$$
-
-Because the $+1$ term is always preserved, gradients can propagate cleanly back through all 18 layers without vanishing.
-
-### Why Transfer Learning from ImageNet Works for Faces:
-1. **Early Conv Layers**: ImageNet filters learn universal edge, boundary, and corner detection (Gabor filters).
-2. **Mid Conv Layers**: Learn complex textures, gradients, and contour curves (eyebrow arches, mouth corners).
-3. **Adapting Grayscale to RGB**:
-   We replicate the 1-channel grayscale image into 3 channels:
-   ```python
-   # Shape: (48, 48) -> (3, 48, 48) -> Resized to (3, 224, 224)
-   rgb_image = cv2.cvtColor(gray_image, cv2.COLOR_GRAY2RGB)
-   ```
-   This allows us to leverage ImageNet pretrained filters without retraining the early conv layers from scratch.
+- **Why it performs better on FER2013**: Early/mid convolutional layers already capture universal edges, curves, and textures, so fine-tuning with data augmentation (`RandomHorizontalFlip`, `RandomRotation`, `RandomResizedCrop`, `ColorJitter`), label smoothing (`0.1`), and `CosineAnnealingLR` generalizes better without overfitting.
 
 ---
 
-## 3. Custom Classifier Head Design
+## 4. Preprocessing Consistency (Training vs. Inference)
 
-The default ResNet-18 final layer is `Linear(512, 1000)`. We replace it with:
-```python
-self.backbone.fc = nn.Sequential(
-    nn.Dropout(p=0.35),               # Prevents co-adaptation of neurons
-    nn.Linear(512, 256),              # Dimensionality reduction
-    nn.BatchNorm1d(256),              # Stabilizes feature distribution
-    nn.ReLU(inplace=True),            # Non-linear activation
-    nn.Dropout(p=0.25),               # Secondary regularization
-    nn.Linear(256, 7)                 # 7 Emotion classes output
-)
-```
-
----
-
-## 4. Hyperparameter Tuning Strategies
-
-### 1. Label Smoothing Cross-Entropy Loss:
-Standard one-hot loss forces logits to $\pm \infty$, leading to overconfidence on mislabeled images. With label smoothing ($\alpha = 0.1$):
-$$y'_k = (1 - \alpha) y_k + \frac{\alpha}{K}$$
-This softens target distributions, significantly improving generalization on noisy FER2013 data.
-
-### 2. Cosine Annealing Learning Rate:
-$$\eta_t = \eta_{min} + \frac{1}{2}(\eta_{max} - \eta_{min})\left(1 + \cos\left(\frac{T_{cur}}{T_{max}}\pi\right)\right)$$
-Starts at $\eta = 10^{-4}$ and gradually decreases to $10^{-6}$, ensuring stable convergence into deep local minima.
-
-### 3. Data Augmentation:
-- `RandomHorizontalFlip(p=0.5)`
-- `RandomRotation(degrees=10)`
-- `RandomResizedCrop(224, scale=(0.85, 1.0))`
-- `ColorJitter(brightness=0.2, contrast=0.2)`
+FER2013 images are grayscale, while webcam/uploaded images are RGB/BGR. Both training (`get_train_transforms` / `get_inference_transforms`) and API inference (`prepare_cv2_image`) apply:
+1. Illumination normalization (CLAHE at inference for low-light faces)
+2. Grayscale conversion replicated to 3 channels
+3. Resize to model input size (`224x224` for ResNet-18, `48x48` for Baseline CNN)
+4. ImageNet normalization (`mean=[0.485, 0.456, 0.406]`, `std=[0.229, 0.224, 0.225]`).

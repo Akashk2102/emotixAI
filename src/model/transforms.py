@@ -1,28 +1,36 @@
 """
 Emotix AI - Image Preprocessing and Data Augmentation Transforms
 
-Theoretical Background:
------------------------
-Augmentation is critical for achieving ~65% validation accuracy on FER2013:
-1. RandomHorizontalFlip: Facial expressions of basic emotions (happy, sad, neutral, surprise)
-   are bilateral and symmetric.
-2. RandomRotation & Crop: Simulates camera angles, head pose tilt, and distance from sensor.
-3. ColorJitter: Addresses variations in webcam illumination and contrast in real-time inference.
-4. Normalization: Standard ImageNet mean and std align with pretrained ResNet-18 weights:
-   mean = [0.485, 0.456, 0.406], std = [0.229, 0.224, 0.225]
+Consistency Note:
+-----------------
+FER2013 training images are 48x48 grayscale faces. During real-time webcam or
+uploaded-image inference, inputs are BGR/RGB color photos. To keep training and
+inference distributions consistent:
+1. Both pipelines convert input faces to grayscale replicated across 3 channels
+   (so ImageNet-pretrained ResNet-18 conv filters work while color/lighting tint
+   bias is removed).
+2. Both apply the exact same resize (`image_size`) and ImageNet normalization
+   (`mean=[0.485, 0.456, 0.406]`, `std=[0.229, 0.224, 0.225]`).
 """
 
-from torchvision import transforms
-from PIL import Image
+import cv2
 import numpy as np
 import torch
+from PIL import Image
+from torchvision import transforms
+
+
+IMAGENET_MEAN = [0.485, 0.456, 0.406]
+IMAGENET_STD = [0.229, 0.224, 0.225]
 
 
 def get_train_transforms(image_size: int = 224) -> transforms.Compose:
     """
-    Data augmentation pipeline for training ResNet-18 on FER2013.
+    Data augmentation pipeline for training on FER2013.
+    Converts to 3-channel grayscale for consistency with inference.
     """
     return transforms.Compose([
+        transforms.Grayscale(num_output_channels=3),
         transforms.Resize((image_size, image_size)),
         transforms.RandomHorizontalFlip(p=0.5),
         transforms.RandomRotation(degrees=10),
@@ -33,43 +41,58 @@ def get_train_transforms(image_size: int = 224) -> transforms.Compose:
         ),
         transforms.ColorJitter(brightness=0.2, contrast=0.2),
         transforms.ToTensor(),
-        transforms.Normalize(
-            mean=[0.485, 0.456, 0.406],
-            std=[0.229, 0.224, 0.225]
-        )
+        transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
     ])
 
 
 def get_inference_transforms(image_size: int = 224) -> transforms.Compose:
     """
-    Deterministic, low-latency transform pipeline for validation and real-time production inference.
+    Deterministic preprocessing pipeline shared by validation, test, and API inference.
     """
     return transforms.Compose([
+        transforms.Grayscale(num_output_channels=3),
         transforms.Resize((image_size, image_size)),
         transforms.ToTensor(),
-        transforms.Normalize(
-            mean=[0.485, 0.456, 0.406],
-            std=[0.229, 0.224, 0.225]
-        )
+        transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
     ])
+
+
+def normalize_illumination_bgr(image_bgr: np.ndarray) -> np.ndarray:
+    """
+    Applies CLAHE (Contrast Limited Adaptive Histogram Equalization) to luminance
+    so poorly illuminated faces remain legible without blowing out highlights.
+    """
+    if len(image_bgr.shape) == 2:
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        return clahe.apply(image_bgr)
+
+    ycrcb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2YCrCb)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    ycrcb[:, :, 0] = clahe.apply(ycrcb[:, :, 0])
+    return cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2BGR)
 
 
 def prepare_pil_image(image: Image.Image, image_size: int = 224) -> torch.Tensor:
     """
-    Utility to convert a PIL Image (RGB or Grayscale) into a normalized (1, 3, H, W) tensor.
+    Converts a PIL Image into a normalized (1, 3, H, W) tensor matching validation preprocessing.
     """
-    if image.mode != "RGB":
-        image = image.convert("RGB")
     transform = get_inference_transforms(image_size=image_size)
     tensor = transform(image)
-    return tensor.unsqueeze(0)  # Add batch dimension -> (1, 3, 224, 224)
+    return tensor.unsqueeze(0)
 
 
-def prepare_cv2_image(cv2_image: np.ndarray, image_size: int = 224) -> torch.Tensor:
+def prepare_cv2_image(
+    cv2_image: np.ndarray,
+    image_size: int = 224,
+    apply_clahe: bool = True
+) -> torch.Tensor:
     """
-    Utility to convert an OpenCV BGR image into a normalized (1, 3, H, W) PyTorch tensor.
+    Converts an OpenCV BGR or Grayscale crop into a normalized (1, 3, H, W) PyTorch tensor.
     """
-    # OpenCV uses BGR; convert to RGB PIL Image
-    rgb_image = cv2_image[:, :, ::-1] if len(cv2_image.shape) == 3 else np.stack([cv2_image]*3, axis=-1)
+    processed = normalize_illumination_bgr(cv2_image) if apply_clahe else cv2_image
+    if len(processed.shape) == 3:
+        rgb_image = cv2.cvtColor(processed, cv2.COLOR_BGR2RGB)
+    else:
+        rgb_image = cv2.cvtColor(processed, cv2.COLOR_GRAY2RGB)
     pil_image = Image.fromarray(rgb_image)
     return prepare_pil_image(pil_image, image_size=image_size)
